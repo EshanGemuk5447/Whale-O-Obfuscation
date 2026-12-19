@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+"""
+Whale 'O Obfuscation (WOO) v3.0.0 - Universal File Encryption Engine
+2026 (C) EshanCreative Group. All rights reserved.
+YOU MAY USE THIS TOOL ON YOURSELF BUT YOU SHALL NOT USE IT ILLEGALLY.
+Encrypts ANY file (video, ELF, image, text, etc.) into garbage .txt output.
+Decryption requires the ORIGINAL prove file - if the prove file changes,
+the encrypted data becomes permanently unrecoverable.
+"""
+import sys, os, time, hmac, hashlib, struct, io, tarfile, secrets, threading
+from collections import deque
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives import hashes
+
+WHALE_LOGO = r"""
+
+     .-------------'```'----....,,__                        _,
+    |                               `'`'`'`'-.,.__        .'(
+    |                                             `'--._.'   )
+    |                                                   `'-.<
+    \               .-'`'-.                            -.    `\
+     \               -.o_.     _                     _,-'`\    |
+      ``````''--.._.-=-._    .'  \            _,,--'`      `-._(
+        (^^^^^^^^`___    '-. |    \  __,,..--'                 `
+         `````````   `'--..___\    |`
+                               `-.,'
+"""
+
+WOO_BANNER = WHALE_LOGO + """
+╔══════════════════════════════════════════════════════════════╗
+║          Whale 'O Obfuscation (WOO) v3.0.0                   ║
+║          Universal File Encryption Engine                    ║
+║          2026 (C) EshanCreative Group. All rights reserved   ║
+║  YOU MAY USE THIS TOOL ON YOURSELF BUT YOU SHALL NOT USE IT  ║
+║                          ILLEGALLY                           ║
+╚══════════════════════════════════════════════════════════════╝
+"""
+
+# ============================================================================
+# PROGRESS BAR — v3.0 chunky feel, v3.1 smooth engine
+#   Chunky █/░ bar, live stage text, whale swimming, background renderer.
+# ============================================================================
+class WooProgressBar:
+    _FULL  = "█"
+    _PART  = "▏▎▍▌▋▊▉"
+    _EMPTY = "░"
+    _BAR_CELLS = 36
+    _WHALE = "🐋"
+    _ANSI = sys.stdout.isatty()
+
+    def __init__(self, total_bytes: int, desc: str = "Processing"):
+        self.total = max(1, total_bytes)
+        self.current = 0
+        self.desc = desc
+        self.stage = desc
+        self.substage = ""
+        self.start = time.monotonic()
+        self._rate = deque()
+        self._lock = threading.Lock()
+        self._done = False
+        self._frame = 0
+        self._wx = 0
+        self._wdir = 1
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def set_stage(self, stage: str, substage: str = ""):
+        with self._lock:
+            self.stage = stage
+            self.substage = substage
+
+    def update(self, advance: int = 1):
+        with self._lock:
+            self.current = min(self.total, self.current + advance)
+
+    def _loop(self):
+        while not self._done:
+            time.sleep(0.08)
+            self._frame += 1
+            self._render()
+
+    def _render(self):
+        now = time.monotonic()
+        with self._lock:
+            cur, total = self.current, self.total
+            stage, substage = self.stage, self.substage
+        frac = cur / total
+        cells = frac * self._BAR_CELLS
+        full = int(cells)
+        rem = cells - full
+        if full >= self._BAR_CELLS:
+            bar = self._FULL * self._BAR_CELLS
+        else:
+            part = self._PART[min(6, int(rem * 7))] if rem > 0.02 else ""
+            bar = self._FULL * full + part + self._EMPTY * (self._BAR_CELLS - full - len(part))
+
+        self._wx += self._wdir
+        if self._wx >= self._BAR_CELLS - 2: self._wdir = -1
+        elif self._wx <= 0: self._wdir = 1
+        whale = " " * self._wx + self._WHALE + " " * (self._BAR_CELLS - self._wx - 2)
+
+        self._rate.append((now, cur))
+        while self._rate and now - self._rate[0][0] > 1.5:
+            self._rate.popleft()
+        eta_str = ""
+        if frac >= 0.005 and len(self._rate) >= 3:
+            t0, c0 = self._rate[0]
+            dt = now - t0
+            if dt > 0.2 and cur > c0:
+                rate = (cur - c0) / dt
+                if rate > 0:
+                    eta_str = f" ETA {int((total - cur) / rate):>4}s"
+
+        pct = int(100 * frac)
+        stage_str = (stage + (" » " + substage if substage else ""))[:28]
+        line1 = f"\r  {stage_str:<28} [{bar}] {pct:3d}% {eta_str}   "
+        line2 = f"\r  {whale}"
+
+        if self._ANSI and self._frame > 1:
+            sys.stdout.write("\033[1A")   # up one line to redraw stage line
+        sys.stdout.write(line1 + "\n" + line2)
+        sys.stdout.flush()
+
+    def close(self):
+        self._done = True
+        self._thread.join(timeout=0.5)
+        if self._ANSI and self._frame > 1:
+            sys.stdout.write("\033[1A")
+        sys.stdout.write(f"\r  {self.stage:<28} [{'█' * self._BAR_CELLS}] 100%\n")
+        sys.stdout.flush()
+
+    def __enter__(self): return self
+    def __exit__(self, *exc): self.close(); return False
+
+
+# ============================================================================
+# Garbage encoder
+# ============================================================================
+GARBAGE_ALPHABET = (
+    '0123456789ABCDEFabcdef!@#$%^&*()_+-=[]{}|;:,.<>?/~`'
+    '░▒▓█▄▀■□◆◇○●'
+)
+GARBAGE_DECODE_MAP = {ch: i for i, ch in enumerate(GARBAGE_ALPHABET)}
+_BLOCK = 16 * 1024
+
+
+def garbage_encode(data: bytes) -> str:
+    out = []
+    with WooProgressBar(len(data), "Encoding Garbage") as bar:
+        for i, byte in enumerate(data):
+            out.append(GARBAGE_ALPHABET[(byte >> 4) & 0x0F])
+            out.append(GARBAGE_ALPHABET[(byte & 0x0F) + 16])
+            if i % 8 == 7:
+                out.append('\n')
+            if i % _BLOCK == 0:
+                bar.update(_BLOCK)
+    return ''.join(out)
+
+
+def garbage_decode(text: str) -> bytes:
+    clean = text.replace('\n', '').replace('\r', '')
+    if len(clean) % 2 != 0:
+        raise ValueError("Garbage payload has odd length - corrupted file")
+    out = bytearray()
+    with WooProgressBar(len(clean) // 2, "Decoding Garbage") as bar:
+        for i in range(0, len(clean), 2):
+            hi = GARBAGE_DECODE_MAP.get(clean[i])
+            lo = GARBAGE_DECODE_MAP.get(clean[i + 1])
+            if hi is None or lo is None or hi >= 16 or lo < 16:
+                raise ValueError(f"Corrupt garbage pair at offset {i}")
+            out.append((hi << 4) | ((lo - 16) & 0x0F))
+            if (i // 2) % _BLOCK == 0:
+                bar.update(_BLOCK)
+    return bytes(out)
+
+
+# ============================================================================
+# ASCII art (lossless)
+# ============================================================================
+class ASCIIArtConverter:
+    WIDTH = 80
+
+    @staticmethod
+    def to_ascii_art(garbage_text: str, width: int = WIDTH) -> str:
+        clean = garbage_text.replace('\n', '')
+        lines = []
+        for i in range(0, len(clean), width):
+            chunk = clean[i:i + width]
+            row = i // width
+            if row % 3 == 1:   lines.append(' ' + chunk)
+            elif row % 3 == 2: lines.append('  ' + chunk)
+            else:              lines.append(chunk)
+        return '\n'.join(lines)
+
+    @staticmethod
+    def from_ascii_art(art_text: str) -> str:
+        return ''.join(line.lstrip(' ') for line in art_text.split('\n'))
+
+
+# ============================================================================
+# Enigma stream cipher
+# ============================================================================
+class EnigmaStreamCipher:
+    def __init__(self, key_seed: bytes):
+        rng = secrets.SystemRandom()
+        rng.seed(int.from_bytes(hashlib.sha512(key_seed).digest()[:8], 'big'))
+        wirings = [
+            "EKMFLGDQVZNTOWYHXUSPAIBRCJ",
+            "AJDKSIRUXBLHWTMCQGZNPYFVOE",
+            "BDFHJLCPRTXVZNYEIWGAKMUSQO",
+        ]
+        self.rotors = []
+        for wiring in wirings:
+            r = {'wiring': [ord(c) - 65 for c in wiring], 'inverse': [0] * 26,
+                 'position': rng.randint(0, 25), 'ring': rng.randint(0, 25)}
+            for i, v in enumerate(r['wiring']): r['inverse'][v] = i
+            self.rotors.append(r)
+        self.reflector = list(range(26))
+        pairs = list(range(26)); rng.shuffle(pairs)
+        for i in range(0, 26, 2):
+            a, b = pairs[i], pairs[i + 1]
+            self.reflector[a] = b; self.reflector[b] = a
+        self.plugboard = list(range(26)); used = set()
+        for _ in range(5):
+            while True:
+                a = rng.randint(0, 25); b = rng.randint(0, 25)
+                if a != b and a not in used and b not in used:
+                    used.add(a); used.add(b)
+                    self.plugboard[a] = b; self.plugboard[b] = a
+                    break
+        self._rng = rng
+
+    def _step(self):
+        carry = True
+        for r in self.rotors:
+            if carry:
+                r['position'] = (r['position'] + 1) % 26
+                carry = r['position'] == r['ring']
+            else: break
+
+    def _pc(self, v):
+        v = self.plugboard[v]
+        for r in self.rotors:
+            off = (r['position'] - r['ring']) % 26
+            v = (r['wiring'][(v + off) % 26] - off + 26) % 26
+        v = self.reflector[v]
+        for r in reversed(self.rotors):
+            off = (r['position'] - r['ring']) % 26
+            v = (r['inverse'][(v + off) % 26] - off + 26) % 26
+        return self.plugboard[v]
+
+    def _ks(self, n):
+        ks = bytearray()
+        for _ in range(n):
+            self._step()
+            hi = self._pc(self._rng.randint(0, 25)) & 0x0F
+            lo = self._pc(self._rng.randint(0, 25)) & 0x0F
+            ks.append((hi << 4) | lo)
+        return bytes(ks)
+
+    def encrypt(self, data, progress=None):
+        ks = self._ks(len(data)); out = bytearray()
+        for i, (a, b) in enumerate(zip(data, ks)):
+            out.append(a ^ b)
+            if progress and i % _BLOCK == 0: progress.update(_BLOCK)
+        return bytes(out)
+
+    decrypt = encrypt
+
+
+# ============================================================================
+# Hash stream ciphers
+# ============================================================================
+class _HashStreamCipher:
+    _ALGO = hashlib.sha512
+
+    def __init__(self, key, nonce):
+        self.key = key; self.nonce = nonce; self.counter = 0
+
+    def _block(self):
+        d = self.key + self.nonce + struct.pack('>Q', self.counter)
+        self.counter += 1
+        return self._ALGO(d).digest()
+
+    def encrypt(self, data, progress=None):
+        out = bytearray(); off = 0; bs = len(self._block())
+        self.counter = 0; last = 0
+        while off < len(data):
+            blk = self._block()
+            take = min(bs, len(data) - off)
+            for i in range(take): out.append(data[off + i] ^ blk[i])
+            off += take
+            if progress and off - last >= _BLOCK:
+                progress.update(off - last); last = off
+        if progress and off > last: progress.update(off - last)
+        return bytes(out)
+
+    decrypt = encrypt
+
+
+class SHA512StreamCipher(_HashStreamCipher): _ALGO = hashlib.sha512
+class SHA256StreamCipher(_HashStreamCipher): _ALGO = hashlib.sha256
+
+
+# ============================================================================
+# Dead blocks
+# ============================================================================
+class DeadBlockManager:
+    BLOCK_SIZE = 64
+    def __init__(self, key): self.key = key
+
+    def _positions_for(self, n):
+        h = hashlib.sha512(self.key + b'deadblocks').digest()
+        cand = set()
+        for i in range(0, 64, 4):
+            pos = (struct.unpack('>I', h[i:i + 4])[0] % 1000) * self.BLOCK_SIZE
+            if 0 <= pos <= n - self.BLOCK_SIZE: cand.add(pos)
+        return sorted(cand)
+
+    def inject(self, data):
+        positions = self._positions_for(len(data))
+        out = bytearray(); prev = 0; injected = []
+        for pos in positions:
+            out.extend(data[prev:pos]); injected.append(len(out))
+            out.extend(os.urandom(self.BLOCK_SIZE)); prev = pos
+        out.extend(data[prev:])
+        return bytes(out), injected
+
+    def remove(self, data, positions):
+        out = bytearray(); prev = 0
+        for pos in positions:
+            out.extend(data[prev:pos]); prev = pos + self.BLOCK_SIZE
+        out.extend(data[prev:])
+        return bytes(out)
+
+
+# ============================================================================
+# Prove key derivation
+# ============================================================================
+class ProveKeyDerivation:
+    def __init__(self, prove_path=None, password=None):
+        self.prove_hash = b''; self.password_hash = b''; self.use_password_only = False
+        if not prove_path and not password:
+            raise ValueError("At least one of prove file (-p) or password (-k) is required")
+        if prove_path:
+            if not os.path.exists(prove_path):
+                raise FileNotFoundError(f"Prove file not found: {prove_path}")
+            with open(prove_path, 'rb') as f:
+                self.prove_hash = hashlib.sha512(f.read()).digest()
+        if password:
+            self.password_hash = hashlib.sha512(password.encode('utf-8')).digest()
+        if not prove_path: self.use_password_only = True
+
+    def derive_key(self, salt, context=b''):
+        material = self.prove_hash + self.password_hash + salt + context
+        return PBKDF2HMAC(algorithm=hashes.SHA512(), length=64, salt=material[:32],
+                          iterations=150000, backend=default_backend()).derive(material)
+
+    def verify_prove(self, stored, prove_path):
+        if self.use_password_only: return True
+        if not prove_path or not os.path.exists(prove_path): return False
+        with open(prove_path, 'rb') as f:
+            return hmac.compare_digest(hashlib.sha512(f.read()).digest(), stored)
+
+
+# ============================================================================
+# WE.E2 engine
+# ============================================================================
+class WEE2Engine:
+    def __init__(self, key, nonce):
+        self.key = key; self.nonce = nonce; self.backend = default_backend()
+
+    def _chunks(self, data):
+        out = []; off = 0; n = len(data)
+        while off < n:
+            rem = n - off
+            lo = min(1024, rem); hi = min(1048576, rem)
+            size = secrets.randbelow(hi - lo + 1) + lo
+            out.append(data[off:off + size]); off += size
+        return out
+
+    def _ck(self, salt, idx):
+        return PBKDF2HMAC(algorithm=hashes.SHA512(), length=32, salt=salt,
+                          iterations=100000, backend=self.backend).derive(
+                              self.key + self.nonce + struct.pack('>I', idx))
+
+    def encrypt(self, plaintext):
+        chunks = self._chunks(plaintext); enc = []
+        with WooProgressBar(len(plaintext) or 1, "WE.E2") as bar:
+            for i, chunk in enumerate(chunks):
+                bar.set_stage("WE.E2", f"chunk {i+1}/{len(chunks)}")
+                iv = os.urandom(16); salt = os.urandom(32)
+                ck = self._ck(salt, i)
+                padder = sym_padding.PKCS7(128).padder()
+                padded = padder.update(chunk) + padder.finalize()
+                e = Cipher(algorithms.AES(ck), modes.CBC(iv), backend=self.backend).encryptor()
+                enc.append(salt + iv + e.update(padded) + e.finalize())
+                bar.update(max(1, len(chunk)))
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode='w:gz') as tar:
+            for i, blob in enumerate(enc):
+                info = tarfile.TarInfo(name=f'chunk_{i:06d}.enc')
+                info.size = len(blob); tar.addfile(info, io.BytesIO(blob))
+        archived = tar_buf.getvalue()
+        sha_key = hashlib.sha512(self.key + self.nonce + b'wee2_sha512').digest()
+        with WooProgressBar(len(archived) or 1, "WE.E2 outer") as bar:
+            bar.set_stage("WE.E2", "SHA512-XOR outer layer")
+            result = SHA512StreamCipher(sha_key, self.nonce).encrypt(archived, bar)
+        return hashlib.sha512(result).digest() + result
+
+    def decrypt(self, ciphertext):
+        if len(ciphertext) < 64: raise ValueError("Ciphertext too short")
+        stored, body = ciphertext[:64], ciphertext[64:]
+        if not hmac.compare_digest(hashlib.sha512(body).digest(), stored):
+            raise ValueError("WE.E2 verification failed")
+        sha_key = hashlib.sha512(self.key + self.nonce + b'wee2_sha512').digest()
+        with WooProgressBar(len(body) or 1, "WE.E2 outer") as bar:
+            bar.set_stage("WE.E2", "SHA512-XOR outer layer")
+            archived = SHA512StreamCipher(sha_key, self.nonce).decrypt(body, bar)
+        tar_buf = io.BytesIO(archived); chunks = []
+        with tarfile.open(fileobj=tar_buf, mode='r:gz') as tar:
+            for m in sorted(tar.getmembers(), key=lambda x: x.name):
+                f = tar.extractfile(m)
+                if f: chunks.append(f.read())
+        out = []
+        with WooProgressBar(sum(len(c) for c in chunks) or 1, "WE.E2") as bar:
+            for i, blob in enumerate(chunks):
+                bar.set_stage("WE.E2", f"chunk {i+1}/{len(chunks)}")
+                if len(blob) < 48: raise ValueError("Invalid chunk")
+                salt, iv, body = blob[:32], blob[32:48], blob[48:]
+                ck = self._ck(salt, i)
+                d = Cipher(algorithms.AES(ck), modes.CBC(iv), backend=self.backend).decryptor()
+                padded = d.update(body) + d.finalize()
+                unpadder = sym_padding.PKCS7(128).unpadder()
+                out.append(unpadder.update(padded) + unpadder.finalize())
+                bar.update(max(1, len(blob)))
+        return b''.join(out)
+
+
+# ============================================================================
+# Multi-layer engine
+# ============================================================================
+class WooCryptoEngine:
+    def __init__(self, key, nonce):
+        self.key = key; self.nonce = nonce; self.backend = default_backend()
+
+    def _aes_round(self, data, salt, iv, ctx, progress):
+        k = PBKDF2HMAC(algorithm=hashes.SHA512(), length=32, salt=salt,
+                       iterations=150000, backend=self.backend).derive(self.key + self.nonce + ctx)
+        padder = sym_padding.PKCS7(128).padder()
+        padded = padder.update(data) + padder.finalize()
+        e = Cipher(algorithms.AES(k), modes.CBC(iv), backend=self.backend).encryptor()
+        body = e.update(padded) + e.finalize()
+        if progress: progress.update(max(1, len(data)))
+        return salt + iv + body
+
+    def _aes_unround(self, data, ctx, progress):
+        salt, iv, body = data[:32], data[32:48], data[48:]
+        k = PBKDF2HMAC(algorithm=hashes.SHA512(), length=32, salt=salt,
+                       iterations=150000, backend=self.backend).derive(self.key + self.nonce + ctx)
+        d = Cipher(algorithms.AES(k), modes.CBC(iv), backend=self.backend).decryptor()
+        padded = d.update(body) + d.finalize()
+        unpadder = sym_padding.PKCS7(128).unpadder()
+        out = unpadder.update(padded) + unpadder.finalize()
+        if progress: progress.update(max(1, len(body)))
+        return out
+
+    def _shuffle(self, data, progress):
+        rng = secrets.SystemRandom()
+        rng.seed(int.from_bytes(hashlib.sha512(self.key + self.nonce + b'shuffle_layer').digest()[:8], 'big'))
+        idx = list(range(len(data))); rng.shuffle(idx)
+        out = bytearray(len(data))
+        for i, j in enumerate(idx):
+            out[j] = data[i]
+            if progress and i % _BLOCK == 0: progress.update(_BLOCK)
+        return bytes(out)
+
+    def _unshuffle(self, data, progress):
+        rng = secrets.SystemRandom()
+        rng.seed(int.from_bytes(hashlib.sha512(self.key + self.nonce + b'shuffle_layer').digest()[:8], 'big'))
+        idx = list(range(len(data))); rng.shuffle(idx)
+        out = bytearray(len(data))
+        for i, j in enumerate(idx):
+            out[i] = data[j]
+            if progress and i % _BLOCK == 0: progress.update(_BLOCK)
+        return bytes(out)
+
+    def encrypt(self, plaintext):
+        total = len(plaintext) * 5 or 1
+        with WooProgressBar(total, "Encryption Pipeline") as bar:
+            bar.set_stage("Round 1/5", "Pre-Encrypt")
+            data = self._aes_round(plaintext, os.urandom(32), os.urandom(16), b'layer1', bar)
+            bar.set_stage("Round 2/5", "Mid-Encrypt")
+            k2 = hashlib.sha512(self.key + self.nonce + b'xor_layer').digest()
+            data = SHA256StreamCipher(k2, self.nonce).encrypt(data, bar)
+            bar.set_stage("Round 3/5", "Post-Encrypt")
+            k3 = hashlib.sha512(self.key + self.nonce + b'enigma_layer').digest()
+            data = EnigmaStreamCipher(k3).encrypt(data, bar)
+            bar.set_stage("Round 4/5", "Additional Encryption")
+            data = self._shuffle(data, bar)
+            bar.set_stage("Round 5/5", "Adding salt to the fried fish")
+            data = self._aes_round(data, os.urandom(32), os.urandom(16), b'final_layer', bar)
+        return data
+
+    def decrypt(self, ciphertext):
+        total = len(ciphertext) * 5 or 1
+        with WooProgressBar(total, "Decryption Pipeline") as bar:
+            bar.set_stage("Reverse Round 5/5", "Removing salt from the fried fish")
+            data = self._aes_unround(ciphertext, b'final_layer', bar)
+            bar.set_stage("Reverse Round 4/5", "Additional Decryption")
+            data = self._unshuffle(data, bar)
+            bar.set_stage("Reverse Round 3/5", "Post-Decrypt")
+            k3 = hashlib.sha512(self.key + self.nonce + b'enigma_layer').digest()
+            data = EnigmaStreamCipher(k3).decrypt(data, bar)
+            bar.set_stage("Reverse Round 2/5", "Mid-Decrypt")
+            k2 = hashlib.sha512(self.key + self.nonce + b'xor_layer').digest()
+            data = SHA256StreamCipher(k2, self.nonce).decrypt(data, bar)
+            bar.set_stage("Reverse Round 1/5", "Pre-Decrypt")
+            data = self._aes_unround(data, b'layer1', bar)
+        return data
+
+
+# ============================================================================
+# Metadata obfuscation
+# ============================================================================
+class MetadataObfuscator:
+    @staticmethod
+    def obfuscate_size(size, key):
+        return SHA512StreamCipher(key, b'meta_obfuscation').encrypt(struct.pack('>Q', size))
+
+    @staticmethod
+    def deobfuscate_size(blob, key):
+        return struct.unpack('>Q', SHA512StreamCipher(key, b'meta_obfuscation').decrypt(blob))[0]
+
+
+class _ReadOnlyKeyView:
+    """Placeholder for `i` mode — no key needed, only reads plaintext fields."""
+    prove_hash = b''
+    password_hash = b''
+    use_password_only = True
+    no_key = True
+    def derive_key(self, *a, **k):
+        raise RuntimeError("derive_key() called in read-only mode")
+    def verify_prove(self, *a, **k):
+        return True
+
+# ============================================================================
+# File processor
+# ============================================================================
+class WooFileProcessor:
+    HEADER_MAGIC = b'WOOv3'
+    HEADER_VERSION = 0x03
+
+    def __init__(self, prove_path=None, password=None):
+        self.prove_derivation = ProveKeyDerivation(prove_path, password)
+
+    def _derive_master(self, salt):
+        return self.prove_derivation.derive_key(salt, b'woo_v3_encryption')
+
+    @staticmethod
+    def _strip_comments(content):
+        keep = []
+        for line in content.split('\n'):
+            s = line.strip()
+            if not s or s.startswith('//'): continue
+            keep.append(line)
+        return '\n'.join(keep)
+
+    def encrypt_file(self, input_path, output_path, use_wee2=False,
+                     use_img=False, use_t=False, comment=""):
+        print(f"[*] Reading input: {input_path}")
+        with open(input_path, 'rb') as f:
+            plaintext = f.read()
+
+        original_size = len(plaintext)
+        timestamp = int(time.time())
+        salt = os.urandom(32)
+        nonce = os.urandom(16)
+        master_key = self._derive_master(salt)
+
+        if use_wee2:
+            print("[*] Using WE.E2 (WOO Encryption Engine 2nd Generation)")
+            encrypted = WEE2Engine(master_key, nonce).encrypt(plaintext)
+        else:
+            print("[*] Using multi-layer engine (5 rounds)")
+            encrypted = WooCryptoEngine(master_key, nonce).encrypt(plaintext)
+
+        tag = hmac.new(master_key + nonce, encrypted, hashlib.sha512).digest()
+        encrypted = encrypted + tag
+
+        dbm = DeadBlockManager(master_key)
+        encrypted, dead_positions = dbm.inject(encrypted)
+
+        meta_key = hashlib.sha512(master_key + nonce + b'metadata').digest()[:16]
+        obf_size = MetadataObfuscator.obfuscate_size(original_size, meta_key)
+
+        if use_t and comment:
+            cb = comment.encode('utf-8')
+            comment_bytes = struct.pack('>H', len(cb)) + cb
+        else:
+            comment_bytes = struct.pack('>H', 0)
+
+        dp = struct.pack('>H', len(dead_positions))
+        for p in dead_positions: dp += struct.pack('>I', p)
+
+        flags = bytes([0x01 if use_wee2 else 0x00,
+                       0x01 if use_img else 0x00,
+                       0x01 if use_t else 0x00])
+        prove_hash = self.prove_derivation.prove_hash
+
+        meta_blob = (struct.pack('>I', timestamp)
+                     + struct.pack('>H', len(prove_hash)) + prove_hash
+                     + struct.pack('>H', len(obf_size)) + obf_size
+                     + dp + comment_bytes + flags)
+        meta_tag = hmac.new(master_key + salt + nonce, meta_blob, hashlib.sha512).digest()
+        header = (self.HEADER_MAGIC + bytes([self.HEADER_VERSION])
+                  + salt + nonce + meta_tag + meta_blob)
+        payload = header + encrypted
+
+        encoded = garbage_encode(payload)
+        if use_img: encoded = ASCIIArtConverter.to_ascii_art(encoded)
+
+        junk_lines = [
+            '// WOOv3 ENCRYPTED PAYLOAD - DO NOT MODIFY',
+            '// ' + ''.join(secrets.choice(GARBAGE_ALPHABET) for _ in range(64)),
+            '// ' + ''.join(secrets.choice(GARBAGE_ALPHABET) for _ in range(64)),
+        ]
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(junk_lines) + '\n' + encoded + '\n' + '// END\n')
+
+        print(f"[+] Encrypted: {input_path} -> {output_path}")
+        print(f"[+] Original size: {original_size} bytes")
+        print(f"[+] Encrypted size: {len(encoded)} chars")
+        print(f"[+] Engine: {'WE.E2 (chunked AES + tar.gz + SHA512-XOR)' if use_wee2 else 'multi-layer (5 Round) [Basic WE.E1]'}")
+        if self.prove_derivation.use_password_only:
+            print(f"[+] Key method: Password-based")
+        else:
+            print(f"[+] Prove hash: {prove_hash.hex()[:16]}...")
+        if use_img: print("[+] Output formatted as ASCII art")
+        if use_t and comment: print(f"[+] Comment attached: {comment[:50]}...")
+        print("[+] Output is garbage .txt - unreversable without WOO + prove file")
+        return True
+
+    def decrypt_file(self, input_path, output_path, prove_path=None):
+        print(f"[*] Reading encrypted: {input_path}")
+        with open(input_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        raw = self._strip_comments(content)
+        if any(line.startswith(' ') for line in raw.split('\n')):
+            raw = ASCIIArtConverter.from_ascii_art(raw)
+        payload = garbage_decode(raw)
+
+        if len(payload) < 5 + 1 + 32 + 16 + 64 or payload[:5] != self.HEADER_MAGIC:
+            raise ValueError("Invalid WOO encrypted file format")
+        off = 5
+        version = payload[off]; off += 1
+        if version != self.HEADER_VERSION:
+            raise ValueError(f"Unsupported version: {version}")
+        salt = payload[off:off + 32]; off += 32
+        nonce = payload[off:off + 16]; off += 16
+        meta_tag = payload[off:off + 64]; off += 64
+        meta_blob = payload[off:]
+
+        m = 0
+        ts = struct.unpack('>I', meta_blob[m:m + 4])[0]; m += 4
+        ph_len = struct.unpack('>H', meta_blob[m:m + 2])[0]; m += 2
+        stored_prove = meta_blob[m:m + ph_len]; m += ph_len
+        os_len = struct.unpack('>H', meta_blob[m:m + 2])[0]; m += 2
+        obf_size = meta_blob[m:m + os_len]; m += os_len
+        dp_count = struct.unpack('>H', meta_blob[m:m + 2])[0]; m += 2
+        dead_positions = []
+        for _ in range(dp_count):
+            dead_positions.append(struct.unpack('>I', meta_blob[m:m + 4])[0]); m += 4
+        cm_len = struct.unpack('>H', meta_blob[m:m + 2])[0]; m += 2
+        comment = ""
+        if cm_len:
+            comment = meta_blob[m:m + cm_len].decode('utf-8'); m += cm_len
+        use_wee2 = meta_blob[m] == 0x01; m += 1
+        use_img = meta_blob[m] == 0x01; m += 1
+        use_t = meta_blob[m] == 0x01; m += 1
+        meta_len = m
+        encrypted = payload[off + meta_len:]
+
+        master_key = self._derive_master(salt)
+        expected_meta = hmac.new(master_key + salt + nonce, meta_blob[:meta_len],
+                                 hashlib.sha512).digest()
+        if not hmac.compare_digest(meta_tag, expected_meta):
+            raise ValueError("Header authentication failed - wrong key or corrupted file")
+
+        if not self.prove_derivation.use_password_only:
+            if prove_path is None:
+                raise ValueError("Prove file required (use -p <file>)")
+            if not self.prove_derivation.verify_prove(stored_prove, prove_path):
+                raise ValueError("PROVE FILE MISMATCH - cannot decrypt")
+            print("[+] Prove file verified - correct key derived")
+        else:
+            print("[+] Password-only mode")
+
+        encrypted = DeadBlockManager(master_key).remove(encrypted, dead_positions)
+        if len(encrypted) < 64: raise ValueError("Payload too short")
+        stored_tag = encrypted[-64:]
+        body = encrypted[:-64]
+        if not hmac.compare_digest(stored_tag, hmac.new(master_key + nonce, body, hashlib.sha512).digest()):
+            raise ValueError("HMAC verification failed - wrong key or corrupted data")
+
+        if use_wee2:
+            print("[*] Using WE.E2 decryption")
+            plaintext = WEE2Engine(master_key, nonce).decrypt(body)
+        else:
+            plaintext = WooCryptoEngine(master_key, nonce).decrypt(body)
+
+        meta_key = hashlib.sha512(master_key + nonce + b'metadata').digest()[:16]
+        plaintext = plaintext[:MetadataObfuscator.deobfuscate_size(obf_size, meta_key)]
+
+        with open(output_path, 'wb') as f:
+            f.write(plaintext)
+        print(f"[+] Decrypted: {input_path} -> {output_path}")
+        print(f"[+] Size: {len(plaintext)} bytes")
+        print(f"[+] Timestamp: {time.ctime(ts)}")
+        if use_t and comment: print(f"[+] Comment: {comment}")
+        return True
+
+    def list_info(self, input_path, show_t=False):
+        # i-mode never needs a key. We only read plaintext header fields.
+        # (Original size is obfuscated and cannot be shown without the key.)
+        print(f"[*] Analyzing: {input_path}")
+        with open(input_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        raw = self._strip_comments(content)
+        if any(line.startswith(' ') for line in raw.split('\n')):
+            raw = ASCIIArtConverter.from_ascii_art(raw)
+        payload = garbage_decode(raw)
+        if payload[:5] != self.HEADER_MAGIC:
+            print("[!] Invalid WOO encrypted file"); return
+        off = 5; version = payload[off]; off += 1
+        off += 32 + 16 + 64
+        m = off
+        ts = struct.unpack('>I', payload[m:m + 4])[0]; m += 4
+        ph_len = struct.unpack('>H', payload[m:m + 2])[0]; m += 2
+        stored_prove = payload[m:m + ph_len]; m += ph_len
+        os_len = struct.unpack('>H', payload[m:m + 2])[0]; m += 2
+        m += os_len
+        dp_count = struct.unpack('>H', payload[m:m + 2])[0]; m += 2
+        m += dp_count * 4
+        cm_len = struct.unpack('>H', payload[m:m + 2])[0]; m += 2
+        comment = ""
+        if cm_len:
+            comment = payload[m:m + cm_len].decode('utf-8'); m += cm_len
+        use_wee2 = payload[m] == 0x01; m += 1
+        use_img = payload[m] == 0x01; m += 1
+        use_t = payload[m] == 0x01; m += 1
+
+        print(f"    Version: 0x{version:02X}")
+        print(f"    Timestamp: {time.ctime(ts)}")
+        print(f"    Dead blocks injected: {dp_count}")
+        print(f"    Encoded size: {len(raw)} chars")
+        print(f"    WE.E2 engine: {'Yes' if use_wee2 else 'No'}")
+        print(f"    ASCII art (img): {'Yes' if use_img else 'No'}")
+        print(f"    Comment (t): {'Yes' if use_t else 'No'}")
+        print(f"    Original size: (encrypted — needs key)")
+        if stored_prove:
+            print(f"    Prove hash: {stored_prove.hex()[:16]}...")
+            print(f"    Key method: prove file")
+        else:
+            print(f"    Key method: password-only")
+        if show_t and use_t and comment:
+            print(f"\n    Comment: {comment}")
+        print("")
+        if stored_prove:
+            print("[!] Decryption requires the ORIGINAL prove file used during encryption")
+        else:
+            print("[!] Decryption requires the PASSWORD used during encryption")
+
+# ============================================================================
+# CLI
+# ============================================================================
+def parse_tags(args):
+    tags = set()
+    for a in args:
+        if a.startswith('-'): continue
+        if ',' in a: tags.update(t.strip().lower() for t in a.split(','))
+        else: tags.add(a.strip().lower())
+    return tags
+
+def _parse_common(argv):
+    out = prove = password = None
+    tags = set()
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == 'o' and i + 1 < len(argv): out = argv[i + 1]; i += 2
+        elif a == 'p' and i + 1 < len(argv): prove = argv[i + 1]; i += 2
+        elif a == 'k' and i + 1 < len(argv): password = argv[i + 1]; i += 2
+        elif a in ('img', 't', 'wee2') or ',' in a: tags.update(parse_tags([a])); i += 1
+        else: i += 1
+    return out, prove, password, tags
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(WOO_BANNER)
+        print("WOO v3.0.0 uses WE.E1 (WOO Encryption Engine 1st-Generation) alongside WE.E2 (It was treated as EXPERIMENTAL)")
+        print("Usage: WOO <command> [options]")
+        print("")
+        print("Commands:")
+        print("  e <input> [p prove|k key] [o output] [tags]   Encrypt a file to garbage .txt")
+        print("  d <input> [p prove|k key] [o output] [tags]   Decrypt .txt back to original")
+        print("  i <input> [t]                                  Show encrypted file info")
+        print("  h                                              Show this help")
+        print("  v                                              Show version")
+        print("")
+        print("Options:")
+        print("  p <file>       Prove file (physical key)")
+        print("  k <password>   Password key (mechanical door)")
+        print("  o <file>       Output file path")
+        print("")
+        print("Tags:")
+        print("  wee2           Encrypt with WE.E2 engine (Experimental)")
+        print("  img            Convert output to ASCII art")
+        print("  t              Add timestamp and comment")
+        print("  Tags can be combined: img,t or t,img")
+        print("")
+        print("2026 (C) EshanCreative Group. All rights reserved")
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+    if cmd == 'h': print(WOO_BANNER); sys.exit(0)
+    if cmd == 'v': print("WOO v3.0.0"); sys.exit(0)
+
+    if cmd == 'i':
+        if len(sys.argv) < 3: print("[!] Error: Please specify encrypted file"); sys.exit(1)
+        show_t = 't' in sys.argv[3:]
+        print(WOO_BANNER)
+        try:
+            # Bypass the key requirement — i is read-only.
+            proc = WooFileProcessor.__new__(WooFileProcessor)
+            proc.prove_derivation = _ReadOnlyKeyView()
+            proc.list_info(sys.argv[2], show_t)
+        except Exception as e:
+            print(f"[!] {e}"); sys.exit(1)
+        sys.exit(0)
+
+    if cmd == 'e':
+        if len(sys.argv) < 3: print("[!] Error: Please specify input file"); sys.exit(1)
+        inp = sys.argv[2]
+        out, prove, password, tags = _parse_common(sys.argv[3:])
+        out = out or (inp + '.woo.txt')
+        use_img = 'img' in tags
+        use_t = 't' in tags
+        use_wee2 = 'wee2' in tags
+        comment = ""
+        if use_t:
+            print("\n[*] Enter your comment/message for this encryption:")
+            print(">~##8> ", end="")
+            try: comment = input()
+            except EOFError: comment = ""
+        print(WOO_BANNER)
+        print(f"[*] Whale 'O Obfuscation (WOO) v3.0.0 - Encryption Mode")
+        try:
+            WooFileProcessor(prove, password).encrypt_file(
+                inp, out, use_wee2=use_wee2, use_img=use_img, use_t=use_t, comment=comment)
+        except Exception as e:
+            print(f"[!] Encryption failed: {e}"); sys.exit(1)
+        sys.exit(0)
+
+    if cmd == 'd':
+        if len(sys.argv) < 3: print("[!] Error: Please specify encrypted file"); sys.exit(1)
+        inp = sys.argv[2]
+        out, prove, password, _ = _parse_common(sys.argv[3:])
+        if not out:
+            out = inp[:-8] if inp.endswith('.woo.txt') else inp + '.decrypted'
+        print(WOO_BANNER)
+        print(f"[*] Whale 'O Obfuscation (WOO) v3.0.0 - Decryption Mode")
+        try:
+            WooFileProcessor(prove, password).decrypt_file(inp, out, prove)
+        except Exception as e:
+            print(f"[!] Decryption failed: {e}"); sys.exit(1)
+        sys.exit(0)
+
+    print(f"[!] Unknown command: {cmd}")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
